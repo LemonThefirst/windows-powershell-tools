@@ -131,6 +131,21 @@ function Write-ProxyConfig($Path, $Address, $Port, $Username, $Password) {
     [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json -Depth 8), $utf8)
 }
 
+function Set-RemoteConnectionLimit($Config) {
+    $name = 'remote-total-connections'
+    $rule = '$ 5'
+    $service = $Config.services[0]
+    $existing = @($Config.climiters | Where-Object { $_.name -ceq $name })
+    if ($service.climiter -ceq $name -and $existing.Count -eq 1 -and
+        @($existing[0].limits).Count -eq 1 -and $existing[0].limits[0] -ceq $rule) {
+        return $false
+    }
+    $others = @($Config.climiters | Where-Object { $_ -and $_.name -cne $name })
+    $service | Add-Member -NotePropertyName climiter -NotePropertyValue $name -Force
+    $Config | Add-Member -NotePropertyName climiters -NotePropertyValue ($others + @{ name = $name; limits = @($rule) }) -Force
+    return $true
+}
+
 function Install-RemoteProxy {
     $taskName = 'RandomMixedProxy-Remote'
     $programRoot = $env:ProgramW6432
@@ -165,6 +180,20 @@ function Install-RemoteProxy {
             throw "Invalid persistent proxy configuration: $configPath"
         }
         $port = [int]$Matches[1]
+        if (Set-RemoteConnectionLimit $config) {
+            $pending = "$configPath.new"
+            [IO.File]::WriteAllText($pending, ($config | ConvertTo-Json -Depth 100), $utf8)
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($task -and $task.State -eq 'Running') {
+                Stop-ScheduledTask -TaskName $taskName
+                $deadline = [DateTime]::UtcNow.AddSeconds(15)
+                while ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out stopping $taskName." }
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            [IO.File]::Replace($pending, $configPath, "$configPath.bak")
+        }
         $action = New-ScheduledTaskAction -Execute $exe -Argument ('-C "{0}"' -f $configPath) -WorkingDirectory $directory
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $localService = ([Security.Principal.SecurityIdentifier]'S-1-5-19').Translate([Security.Principal.NTAccount]).Value
@@ -203,7 +232,7 @@ function Install-RemoteProxy {
         } else {
             New-NetFirewallRule @ruleSettings -DisplayName $taskName | Out-Null
         }
-        Write-Host "Background proxy ready. Startup task: $taskName"
+        Write-Host "Background proxy ready (max 5 simultaneous connections total). Startup task: $taskName"
         $addresses = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
             Where-Object { $_.NetAdapter.Status -eq 'Up' } |
             Sort-Object { if ($_.IPv4DefaultGateway) { 0 } else { 1 } } |
