@@ -99,6 +99,18 @@ function Get-GostExecutable([string]$DataDirectory) {
         Copy-Item -LiteralPath $executables[0].FullName -Destination $exePath -Force
         [IO.File]::WriteAllText($hashPath, (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash, $utf8)
         return $exePath
+    } catch {
+        # Windows may wrap the antivirus error inside a PowerShell exception.
+        $cause = $_.Exception
+        while ($null -ne $cause) {
+            if ($cause.HResult -in -2147024671, -2147024670 -or
+                $cause.Message -match 'contains a virus or potentially unwanted software') {
+                Write-Warning "Security software blocked $assetName during installation. Check its detection history for the threat name and action."
+                break
+            }
+            $cause = $cause.InnerException
+        }
+        throw
     } finally {
         Remove-Item -LiteralPath $downloadDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
