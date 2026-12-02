@@ -1,14 +1,16 @@
 #requires -Version 5.1
 <#
 One TCP port for authenticated HTTP (including CONNECT) and SOCKS5.
-Each run creates a new random port, username and password.
+Use -InstallRemote for a persistent, authenticated proxy on all IPv4 interfaces.
+Foreground runs create a new random port, username and password.
 Keep the console open; press Ctrl+C to stop this instance.
 #>
 [CmdletBinding()]
 param(
     [string]$ListenAddress = '127.0.0.1',
     [switch]$OpenFirewall,
-    [string]$AllowedRemoteAddress = 'Any'
+    [string]$AllowedRemoteAddress = 'Any',
+    [switch]$InstallRemote
 )
 
 $ErrorActionPreference = 'Stop'
@@ -102,8 +104,117 @@ function Get-GostExecutable([string]$DataDirectory) {
     }
 }
 
+function Write-ProxyConfig($Path, $Address, $Port, $Username, $Password) {
+    $config = @{
+        services = @(@{
+            name = 'random-mixed-proxy'
+            addr = "${Address}:$Port"
+            handler = @{
+                type = 'auto'
+                auth = @{ username = $username; password = $password }
+            }
+            listener = @{ type = 'tcp' }
+        })
+    }
+    [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json -Depth 8), $utf8)
+}
+
+function Install-RemoteProxy {
+    $taskName = 'RandomMixedProxy-Remote'
+    $programRoot = $env:ProgramW6432
+    if (-not $programRoot) { $programRoot = $env:ProgramFiles }
+    $directory = Join-Path $programRoot 'RandomMixedProxy'
+    [void][IO.Directory]::CreateDirectory($directory)
+
+    # Limit access to the executable and plaintext credentials before creating them.
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-19') {
+        $account = [Security.Principal.SecurityIdentifier]::new($sid)
+        $rights = if ($sid -eq 'S-1-5-19') { 'ReadAndExecute' } else { 'FullControl' }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $account, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    Set-Acl -LiteralPath $directory -AclObject $acl
+    $lock = [IO.File]::Open((Join-Path $directory 'install.lock'), 'OpenOrCreate', 'Write', 'None')
+    try {
+        $exe = Get-GostExecutable $directory
+        $configPath = Join-Path $directory 'gost.json'
+        if (-not (Test-Path -LiteralPath $configPath)) {
+            $port = Get-RandomFreePort ([Net.IPAddress]::Any)
+            $temporaryConfig = "$configPath.new"
+            Write-ProxyConfig $temporaryConfig '0.0.0.0' $port ('u' + (New-RandomHex 6)) (New-RandomHex 16)
+            [IO.File]::Move($temporaryConfig, $configPath)
+        }
+        $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+        $service = $config.services[0]
+        if ($service.addr -notmatch '^0\.0\.0\.0:(\d+)$' -or
+            -not $service.handler.auth.username -or -not $service.handler.auth.password) {
+            throw "Invalid persistent proxy configuration: $configPath"
+        }
+        $port = [int]$Matches[1]
+        $action = New-ScheduledTaskAction -Execute $exe -Argument ('-C "{0}"' -f $configPath) -WorkingDirectory $directory
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $localService = ([Security.Principal.SecurityIdentifier]'S-1-5-19').Translate([Security.Principal.NTAccount]).Value
+        $principal = New-ScheduledTaskPrincipal -UserId $localService -LogonType ServiceAccount
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+        if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+            Start-ScheduledTask -TaskName $taskName
+        }
+        $ready = $false
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $socket = Get-NetTCPConnection -State Listen -LocalAddress '0.0.0.0' -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($socket -and (Get-Process -Id $socket.OwningProcess -ErrorAction SilentlyContinue).Path -eq $exe) {
+                $ready = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $ready) {
+            $result = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
+            throw "Proxy did not listen on TCP $port. Task: $taskName, last result: $result"
+        }
+        $ruleSettings = @{
+            Name = $taskName
+            Enabled = 'True'
+            Direction = 'Inbound'
+            Action = 'Allow'
+            Profile = 'Any'
+            RemoteAddress = 'Any'
+            Protocol = 'TCP'
+            LocalPort = $port
+            Program = $exe
+        }
+        if (Get-NetFirewallRule -Name $taskName -ErrorAction SilentlyContinue) {
+            Set-NetFirewallRule @ruleSettings
+        } else {
+            New-NetFirewallRule @ruleSettings -DisplayName $taskName | Out-Null
+        }
+        Write-Host "Background proxy ready. Startup task: $taskName"
+        Write-Host "Replace SERVER_IP with the server address. Allow TCP $port in your cloud firewall/router if needed."
+        $auth = $service.handler.auth
+        Write-Host "HTTP:   http://$($auth.username):$($auth.password)@SERVER_IP:$port"
+        Write-Host "SOCKS5: socks5://$($auth.username):$($auth.password)@SERVER_IP:$port"
+        Write-Host "Credentials: $configPath"
+    } finally {
+        $lock.Dispose()
+    }
+}
+
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'This launcher requires Windows.' }
+    if ($InstallRemote) {
+        if ($PSBoundParameters.ContainsKey('ListenAddress') -or $PSBoundParameters.ContainsKey('AllowedRemoteAddress') -or $OpenFirewall) {
+            throw 'Use -InstallRemote alone for the persistent remote proxy.'
+        }
+        $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run -InstallRemote from an Administrator PowerShell window.'
+        }
+        Install-RemoteProxy
+        return
+    }
     $ipAddress = [Net.IPAddress]::Parse($ListenAddress)
     if ($ipAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
         throw 'ListenAddress must be an IPv4 address, for example 127.0.0.1 or 0.0.0.0.'
@@ -132,18 +243,7 @@ try {
     $errorLog = Join-Path $runDirectory 'stderr.log'
     $outputLog = Join-Path $runDirectory 'stdout.log'
 
-    $config = @{
-        services = @(@{
-            name = 'random-mixed-proxy'
-            addr = "${ListenAddress}:$port"
-            handler = @{
-                type = 'auto'
-                auth = @{ username = $username; password = $password }
-            }
-            listener = @{ type = 'tcp' }
-        })
-    }
-    [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json -Depth 8), $utf8)
+    Write-ProxyConfig $configPath $ListenAddress $port $username $password
 
     # Credentials stay in the configuration file instead of the process command line.
     $arguments = '-C "{0}"' -f $configPath
