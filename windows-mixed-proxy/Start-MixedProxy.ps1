@@ -131,19 +131,132 @@ function Write-ProxyConfig($Path, $Address, $Port, $Username, $Password) {
     [IO.File]::WriteAllText($Path, ($config | ConvertTo-Json -Depth 8), $utf8)
 }
 
-function Set-RemoteConnectionLimit($Config) {
-    $name = 'remote-total-connections'
-    $rule = '$ 5'
-    $service = $Config.services[0]
-    $existing = @($Config.climiters | Where-Object { $_.name -ceq $name })
-    if ($service.climiter -ceq $name -and $existing.Count -eq 1 -and
-        @($existing[0].limits).Count -eq 1 -and $existing[0].limits[0] -ceq $rule) {
-        return $false
+function Get-QueueExecutable($Directory) {
+    # Compile with the .NET Framework that ships with Windows PowerShell 5.1.
+    $source = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+
+public static class MixedProxyQueue {
+    const int Capacity = 5, WaitingLimit = 20, WaitSeconds = 15;
+    sealed class Pending {
+        public TcpClient Client;
+        public Stopwatch Age = Stopwatch.StartNew();
     }
-    $others = @($Config.climiters | Where-Object { $_ -and $_.name -cne $name })
-    $service | Add-Member -NotePropertyName climiter -NotePropertyValue $name -Force
-    $Config | Add-Member -NotePropertyName climiters -NotePropertyValue ($others + @{ name = $name; limits = @($rule) }) -Force
-    return $true
+    static readonly Queue<Pending> waiting = new Queue<Pending>();
+    static int active, backendPort;
+
+    // Called with the queue lock held. Never send expired clients to GOST.
+    static void Expire() {
+        while (waiting.Count > 0 && waiting.Peek().Age.Elapsed.TotalSeconds >= WaitSeconds)
+            waiting.Dequeue().Client.Close();
+    }
+    static void Dispatch() {
+        Expire();
+        while (active < Capacity && waiting.Count > 0) {
+            TcpClient client = waiting.Dequeue().Client;
+            active++;
+            ThreadPool.QueueUserWorkItem(delegate { Forward(client); });
+        }
+    }
+    static void Copy(NetworkStream input, NetworkStream output, TcpClient from, TcpClient to) {
+        try {
+            input.CopyTo(output);
+            to.Client.Shutdown(SocketShutdown.Send);
+        } catch (Exception) {
+            from.Close();
+            to.Close();
+        }
+    }
+    static void Forward(TcpClient client) {
+        try {
+            using (client)
+            using (TcpClient backend = new TcpClient()) {
+                backend.Connect(IPAddress.Loopback, backendPort);
+                NetworkStream remote = client.GetStream();
+                NetworkStream local = backend.GetStream();
+                Thread upload = new Thread(delegate() { Copy(remote, local, client, backend); });
+                upload.IsBackground = true;
+                upload.Start();
+                Copy(local, remote, backend, client);
+                upload.Join();
+            }
+        } catch (SocketException) {
+            client.Close();
+        } finally {
+            lock (waiting) { active--; Dispatch(); }
+        }
+    }
+    public static void Main(string[] args) {
+        backendPort = int.Parse(args[1]);
+        TcpListener listener = new TcpListener(IPAddress.Any, int.Parse(args[0]));
+        listener.ExclusiveAddressUse = true;
+        listener.Start();
+        using (Timer timer = new Timer(delegate { lock (waiting) { Expire(); } }, null, 250, 250)) {
+            while (true) {
+                TcpClient client = listener.AcceptTcpClient();
+                lock (waiting) {
+                    Expire();
+                    if (waiting.Count >= WaitingLimit) { client.Close(); continue; }
+                    waiting.Enqueue(new Pending { Client = client });
+                    Dispatch();
+                }
+            }
+        }
+    }
+}
+'@
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $version = [BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes($source))).Replace('-', '').Substring(0, 16)
+    } finally { $hash.Dispose() }
+    $queueExe = Join-Path $Directory "queue-$version.exe"
+    if (-not (Test-Path -LiteralPath $queueExe)) {
+        $sourcePath = Join-Path $Directory 'queue.cs'
+        [IO.File]::WriteAllText($sourcePath, $source, $utf8)
+        $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+        $pending = Join-Path $Directory 'queue-build.exe'
+        & $compiler /nologo /target:exe /optimize+ "/out:$pending" $sourcePath | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the TCP queue with the Windows .NET Framework compiler.' }
+        [IO.File]::Move($pending, $queueExe)
+    }
+    return $queueExe
+}
+
+function Stop-RunningProxyTask($Task) {
+    if (-not $Task -or $Task.State -ne 'Running') { return }
+    $name = $Task.TaskName
+    Stop-ScheduledTask -TaskName $name
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((Get-ScheduledTask -TaskName $name).State -eq 'Running') {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out stopping $name." }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Start-ProxyTask($Name, $Program, $Arguments, $Address, $Port, $Directory) {
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task -or $task.Actions[0].Execute -ine $Program -or $task.Actions[0].Arguments -cne $Arguments) {
+        Stop-RunningProxyTask $task
+        $action = New-ScheduledTaskAction -Execute $Program -Argument $Arguments -WorkingDirectory $Directory
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $account = ([Security.Principal.SecurityIdentifier]'S-1-5-19').Translate([Security.Principal.NTAccount]).Value
+        $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType ServiceAccount
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    }
+    if ((Get-ScheduledTask -TaskName $Name).State -ne 'Running') { Start-ScheduledTask -TaskName $Name }
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $socket = Get-NetTCPConnection -State Listen -LocalAddress $Address -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($socket -and (Get-Process -Id $socket.OwningProcess -ErrorAction SilentlyContinue).Path -eq $Program) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "Task $Name did not listen on ${Address}:$Port (task result: $((Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult))."
 }
 
 function Install-RemoteProxy {
@@ -180,59 +293,59 @@ function Install-RemoteProxy {
             throw "Invalid persistent proxy configuration: $configPath"
         }
         $port = [int]$Matches[1]
-        if (Set-RemoteConnectionLimit $config) {
-            $pending = "$configPath.new"
-            [IO.File]::WriteAllText($pending, ($config | ConvertTo-Json -Depth 100), $utf8)
-            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($task -and $task.State -eq 'Running') {
-                Stop-ScheduledTask -TaskName $taskName
-                $deadline = [DateTime]::UtcNow.AddSeconds(15)
-                while ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') {
-                    if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out stopping $taskName." }
-                    Start-Sleep -Milliseconds 250
-                }
-            }
-            [IO.File]::Replace($pending, $configPath, "$configPath.bak")
-        }
-        $action = New-ScheduledTaskAction -Execute $exe -Argument ('-C "{0}"' -f $configPath) -WorkingDirectory $directory
-        $trigger = New-ScheduledTaskTrigger -AtStartup
-        $localService = ([Security.Principal.SecurityIdentifier]'S-1-5-19').Translate([Security.Principal.NTAccount]).Value
-        $principal = New-ScheduledTaskPrincipal -UserId $localService -LogonType ServiceAccount
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-        if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
-            Start-ScheduledTask -TaskName $taskName
-        }
-        $ready = $false
-        for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            $socket = Get-NetTCPConnection -State Listen -LocalAddress '0.0.0.0' -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($socket -and (Get-Process -Id $socket.OwningProcess -ErrorAction SilentlyContinue).Path -eq $exe) {
-                $ready = $true
-                break
-            }
-            Start-Sleep -Milliseconds 500
-        }
-        if (-not $ready) {
-            $result = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
-            throw "Proxy did not listen on TCP $port. Task: $taskName, last result: $result"
-        }
-        $ruleSettings = @{
-            Name = $taskName
-            Enabled = 'True'
-            Direction = 'Inbound'
-            Action = 'Allow'
-            Profile = 'Any'
-            RemoteAddress = 'Any'
-            Protocol = 'TCP'
-            LocalPort = $port
-            Program = $exe
-        }
-        if (Get-NetFirewallRule -Name $taskName -ErrorAction SilentlyContinue) {
-            Set-NetFirewallRule @ruleSettings
+        $queueExe = Get-QueueExecutable $directory
+        # Keep the original config as the public endpoint record and rollback source.
+        $backendConfig = Join-Path $directory 'gost-loopback.json'
+        if (Test-Path -LiteralPath $backendConfig) {
+            $backend = Get-Content -LiteralPath $backendConfig -Raw | ConvertFrom-Json
+            if ($backend.services[0].addr -notmatch '^127\.0\.0\.1:(\d+)$') { throw "Invalid backend address: $backendConfig" }
+            $backendPort = [int]$Matches[1]
         } else {
-            New-NetFirewallRule @ruleSettings -DisplayName $taskName | Out-Null
+            do { $backendPort = Get-RandomFreePort ([Net.IPAddress]::Loopback) } while ($backendPort -eq $port)
         }
-        Write-Host "Background proxy ready (max 5 simultaneous connections total). Startup task: $taskName"
+        $service.addr = "127.0.0.1:$backendPort"
+        # The entry point owns all five slots, including during TCP teardown.
+        $service.PSObject.Properties.Remove('climiter')
+        $backendText = $config | ConvertTo-Json -Depth 100
+        $backendTask = "$taskName-Backend"
+        if (-not (Test-Path -LiteralPath $backendConfig)) {
+            [IO.File]::WriteAllText("$backendConfig.new", $backendText, $utf8)
+            [IO.File]::Move("$backendConfig.new", $backendConfig)
+        } elseif ([IO.File]::ReadAllText($backendConfig) -cne $backendText) {
+            $runningBackend = Get-ScheduledTask -TaskName $backendTask -ErrorAction SilentlyContinue
+            Stop-RunningProxyTask $runningBackend
+            [IO.File]::WriteAllText("$backendConfig.new", $backendText, $utf8)
+            [IO.File]::Replace("$backendConfig.new", $backendConfig, "$backendConfig.bak")
+        }
+        Start-ProxyTask $backendTask $exe ('-C "{0}"' -f $backendConfig) '127.0.0.1' $backendPort $directory
+        $oldTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $restoreLegacy = $oldTask -and $oldTask.Actions[0].Execute -ieq $exe -and $oldTask.State -eq 'Running'
+        try {
+            Start-ProxyTask $taskName $queueExe "$port $backendPort" '0.0.0.0' $port $directory
+            $ruleSettings = @{
+                Name = $taskName
+                Enabled = 'True'
+                Direction = 'Inbound'
+                Action = 'Allow'
+                Profile = 'Any'
+                RemoteAddress = 'Any'
+                Protocol = 'TCP'
+                LocalPort = $port
+                Program = $queueExe
+            }
+            if (Get-NetFirewallRule -Name $taskName -ErrorAction SilentlyContinue) {
+                Set-NetFirewallRule @ruleSettings
+            } else {
+                New-NetFirewallRule @ruleSettings -DisplayName $taskName | Out-Null
+            }
+        } catch {
+            if ($restoreLegacy) {
+                Write-Warning 'Restoring the previous public listener.'
+                Start-ProxyTask $taskName $exe ('-C "{0}"' -f $configPath) '0.0.0.0' $port $directory
+            }
+            throw
+        }
+        Write-Host "Background proxy ready (5 active, 20 queue slots, 15s queue timeout). Startup task: $taskName"
         $addresses = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
             Where-Object { $_.NetAdapter.Status -eq 'Up' } |
             Sort-Object { if ($_.IPv4DefaultGateway) { 0 } else { 1 } } |
