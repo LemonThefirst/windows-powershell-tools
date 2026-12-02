@@ -192,10 +192,22 @@ function Install-RemoteProxy {
             New-NetFirewallRule @ruleSettings -DisplayName $taskName | Out-Null
         }
         Write-Host "Background proxy ready. Startup task: $taskName"
-        Write-Host "Replace SERVER_IP with the server address. Allow TCP $port in your cloud firewall/router if needed."
+        $addresses = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
+            Where-Object { $_.NetAdapter.Status -eq 'Up' } |
+            Sort-Object { if ($_.IPv4DefaultGateway) { 0 } else { 1 } } |
+            ForEach-Object { $_.IPv4Address } |
+            Where-Object { $_.IPAddress -and $_.IPAddress -notmatch '^(127\.|169\.254\.|0\.)' } |
+            Select-Object -ExpandProperty IPAddress -Unique)
         $auth = $service.handler.auth
-        Write-Host "HTTP:   http://$($auth.username):$($auth.password)@SERVER_IP:$port"
-        Write-Host "SOCKS5: socks5://$($auth.username):$($auth.password)@SERVER_IP:$port"
+        Write-Host 'HTTP / SOCKS5 (IP:port:username:password):'
+        if (-not $addresses.Count) {
+            Write-Warning 'Could not determine the host IPv4 address. Replace SERVER_IP with its reachable address.'
+            $addresses = @('SERVER_IP')
+        }
+        foreach ($address in $addresses) {
+            Write-Host ("{0}:{1}:{2}:{3}" -f $address, $port, $auth.username, $auth.password)
+        }
+        Write-Host "For access through NAT, use the mapped public IP and port. Allow TCP $port in your cloud firewall/router if needed."
         Write-Host "Credentials: $configPath"
     } finally {
         $lock.Dispose()
