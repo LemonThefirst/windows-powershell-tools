@@ -143,7 +143,7 @@ using System.Net.Sockets;
 using System.Threading;
 
 public static class MixedProxyQueue {
-    const int Capacity = 5, WaitingLimit = 20, WaitSeconds = 15;
+    const int Capacity = 10, WaitingLimit = 100, WaitSeconds = 15;
     sealed class Pending {
         public TcpClient Client;
         public Stopwatch Age = Stopwatch.StartNew();
@@ -304,7 +304,7 @@ function Install-RemoteProxy {
             do { $backendPort = Get-RandomFreePort ([Net.IPAddress]::Loopback) } while ($backendPort -eq $port)
         }
         $service.addr = "127.0.0.1:$backendPort"
-        # The entry point owns all five slots, including during TCP teardown.
+        # The entry point owns all forwarding slots, including during TCP teardown.
         $service.PSObject.Properties.Remove('climiter')
         $backendText = $config | ConvertTo-Json -Depth 100
         $backendTask = "$taskName-Backend"
@@ -345,7 +345,7 @@ function Install-RemoteProxy {
             }
             throw
         }
-        Write-Host "Background proxy ready (5 active, 20 queue slots, 15s queue timeout). Startup task: $taskName"
+        Write-Host "Background proxy ready (10 active, 100 queue slots, 15s queue timeout). Startup task: $taskName"
         $addresses = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
             Where-Object { $_.NetAdapter.Status -eq 'Up' } |
             Sort-Object { if ($_.IPv4DefaultGateway) { 0 } else { 1 } } |
