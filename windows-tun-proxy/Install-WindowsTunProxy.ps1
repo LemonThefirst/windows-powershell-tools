@@ -102,6 +102,43 @@ function Get-ProxyEngine([string] $stage) {
     return $exe
 }
 
+function Invoke-TunProbe([uri] $site, $adapter) {
+    # Keep curl metadata separate from the response body and leave TLS verification enabled.
+    $format = '\nTUN-PROBE|%{http_code}|%{remote_ip}|%{local_ip}'
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $curlError = Join-Path $stage 'probe-errors.txt'
+    $lines = @(& $curl -q --noproxy '*' -4 -sS --stderr $curlError --connect-timeout 8 --max-time 20 --max-filesize 131072 --write-out $format $site.AbsoluteUri)
+    $code = $LASTEXITCODE
+    if (-not $lines.Count -or $lines[-1] -notmatch '^TUN-PROBE\|(\d{3})\|([\d.]*)\|([\d.]*)$') {
+        throw "curl=$code, missing connection metadata"
+    }
+    $http, $remote, $local = $Matches[1], $Matches[2], $Matches[3]
+    if ($code -ne 0) {
+        $meaning = @{6='DNS lookup';7='TCP connect';28='timeout';35='TLS handshake';52='empty response';56='receive';60='certificate verification'}
+        $detail = $meaning[$code]
+        $message = Get-Content -LiteralPath $curlError -Raw -ErrorAction SilentlyContinue
+        if ($message -match '\b(?:CRYPT_E|SEC_E|CERT_E)_[A-Z_]+\b') { $detail = "$detail $($Matches[0])" }
+        throw "curl=$code $detail, HTTP=$http"
+    }
+    if ($http -ne '200') { throw "HTTP=$http" }
+    if (-not $remote -or -not $local) { throw 'curl did not report both socket addresses' }
+    $route = @(Find-NetRoute -LocalIPAddress $local -RemoteIPAddress $remote)
+    if ($route.InterfaceIndex -notcontains $adapter.ifIndex) {
+        $found = ($route.InterfaceIndex | Sort-Object -Unique) -join ','
+        throw "route interface=$found, expected TUN=$($adapter.ifIndex)"
+    }
+    if ($lines.Count -lt 2) { throw 'empty response body' }
+    $body = ($lines[0..($lines.Count-2)] -join "`n").Trim()
+    if ($site.Host -eq 'example.com') {
+        if ($body -notmatch '(?i)Example Domain') { throw 'unexpected HTTPS test page' }
+        return 'HTTPS verified via TUN; public exit IP unavailable'
+    }
+    if ($site.Host -eq 'www.cloudflare.com' -and $body -match '(?m)^ip=([^\s]+)') { $body = $Matches[1] }
+    [ipaddress] $exitAddress = $null
+    if (-not [ipaddress]::TryParse($body, [ref]$exitAddress)) { throw 'unexpected exit-IP response' }
+    return "Public exit IP: $($exitAddress.IPAddressToString)"
+}
+
 function Test-TunExit([ipaddress[]] $peers) {
     for ($i = 0; $i -lt 30; $i++) {
         $adapter = Get-NetAdapter -Name $tunName -IncludeHidden -ErrorAction SilentlyContinue
@@ -120,19 +157,13 @@ function Test-TunExit([ipaddress[]] $peers) {
     # Query the TUN DNS address explicitly so a cached system answer cannot mask broken DoH.
     $answers = @(Resolve-DnsName -Server '172.31.255.2' -Name 'www.cloudflare.com' -Type A -DnsOnly -NoHostsFile -QuickTimeout)
     if (-not ($answers | Where-Object IPAddress)) { throw 'DNS through the TUN did not return an address.' }
-    foreach ($site in 'https://api.ipify.org','https://www.cloudflare.com/cdn-cgi/trace') {
-        $lines = @(& "$env:SystemRoot\System32\curl.exe" -q --noproxy '*' -4 -fs --connect-timeout 5 --max-time 15 --write-out '\n%{remote_ip}' $site)
-        if ($LASTEXITCODE -ne 0 -or $lines.Count -lt 2) { continue }
-        $remote = $lines[-1].Trim()
-        $route = @(Find-NetRoute -RemoteIPAddress $remote)
-        $body = $lines[0..($lines.Count-2)] -join "`n"
-        if ($site -like '*cloudflare.com*' -and $body -match '(?m)^ip=([^\s]+)') { $body = $Matches[1] }
-        [ipaddress] $exitAddress = $null
-        if ($route.InterfaceIndex -contains $adapter.ifIndex -and [ipaddress]::TryParse($body.Trim(), [ref]$exitAddress)) {
-            return $exitAddress.IPAddressToString
+    Write-Host 'TUN, management routes and DNS checks passed.'
+    foreach ($site in 'https://api.ipify.org','https://www.cloudflare.com/cdn-cgi/trace','https://example.com/') {
+        try { return (Invoke-TunProbe $site $adapter) } catch {
+            Write-Warning ("HTTPS probe {0}: {1}" -f ([uri]$site).Host, $_.Exception.Message)
         }
     }
-    throw 'HTTPS exit check through the TUN failed. Check proxy protocol, credentials, certificate and CONNECT access.'
+    throw 'All HTTPS probes failed; see the probe warnings above.'
 }
 
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
@@ -216,7 +247,7 @@ try {
         try {
             $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Description $owner -Force
             Start-ScheduledTask -TaskName $taskName -TaskPath '\'
-            $exitIp = Test-TunExit $peers
+            $exitSummary = Test-TunExit $peers
         } catch {
             $failure = $_
             try {
@@ -231,13 +262,29 @@ try {
                 $keepStage = $true
                 throw "TUN setup and rollback both failed. Use the host console. Setup: $failure Rollback: $_"
             }
+            $engineLog = Join-Path $stage 'sing-box.log'
+            if (Test-Path -LiteralPath $engineLog) {
+                try {
+                    $savedLog = Join-Path $root 'last-failure.log'
+                    Get-Content -LiteralPath $engineLog -Tail 120 | Set-Content -LiteralPath $savedLog -Encoding UTF8
+                    Write-Warning "Local sing-box log for this attempt: $savedLog"
+                    $logText = Get-Content -LiteralPath $savedLog -Raw
+                    if ($logText -match '\b407\b|proxy authentication required') {
+                        Write-Warning 'Engine log contains HTTP 407 (proxy authentication required).'
+                    } elseif ($logText -match 'x509:|certificate verify failed') {
+                        Write-Warning 'Engine log contains a TLS certificate verification error.'
+                    } elseif ($logText -match 'connection refused|actively refused') {
+                        Write-Warning 'Engine log contains a refused TCP connection.'
+                    }
+                } catch { Write-Warning 'Could not save the local sing-box log.' }
+            }
             throw "TUN setup failed; restored the previous task state. $failure"
         }
         $keepStage = $true
         Get-ChildItem -LiteralPath $root -Directory -Filter 'install-*' |
             Where-Object { $_.Name -match '^install-[0-9a-f]{32}$' -and $_.FullName -ne $stage } |
             Remove-Item -Force -Recurse
-        Write-Host "WindowsTunProxy ready. IPv4 exit: $exitIp. Startup task: $taskName."
+        Write-Host "WindowsTunProxy ready. $exitSummary. Startup task: $taskName."
     } finally {
         if (-not $keepStage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
