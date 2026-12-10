@@ -103,32 +103,53 @@ function Get-ProxyEngine([string] $stage) {
 }
 
 function Invoke-TunProbe([uri] $site, $adapter) {
-    # Keep curl metadata separate from the response body and leave TLS verification enabled.
-    $format = '\nTUN-PROBE|%{http_code}|%{remote_ip}|%{local_ip}'
-    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-    $curlError = Join-Path $stage 'probe-errors.txt'
-    $lines = @(& $curl -q --noproxy '*' -4 -sS --stderr $curlError --connect-timeout 8 --max-time 20 --max-filesize 131072 --write-out $format $site.AbsoluteUri)
-    $code = $LASTEXITCODE
-    if (-not $lines.Count -or $lines[-1] -notmatch '^TUN-PROBE\|(\d{3})\|([\d.]*)\|([\d.]*)$') {
-        throw "curl=$code, missing connection metadata"
+    $remote = [Net.Dns]::GetHostAddresses($site.DnsSafeHost) |
+        Where-Object AddressFamily -eq InterNetwork | Select-Object -First 1
+    if (-not $remote) { throw 'DNS returned no IPv4 address' }
+    $tcp = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+    $tls = $null
+    $phase = 'TCP connect'
+    try {
+        $connect = $tcp.ConnectAsync($remote, $site.Port)
+        if (-not $connect.Wait(8000)) { throw 'timed out' }
+        $socket = $tcp.Client
+        $phase = 'route lookup'
+        $route = @(Find-NetRoute -LocalIPAddress $socket.LocalEndPoint.Address.IPAddressToString -RemoteIPAddress $socket.RemoteEndPoint.Address.IPAddressToString)
+        if ($route.InterfaceIndex -notcontains $adapter.ifIndex) {
+            $found = ($route.InterfaceIndex | Sort-Object -Unique) -join ','
+            throw "route interface=$found, expected TUN=$($adapter.ifIndex)"
+        }
+        $phase = 'TLS handshake'
+        $tls = [Net.Security.SslStream]::new($tcp.GetStream(), $false)
+        $handshake = $tls.AuthenticateAsClientAsync($site.DnsSafeHost, [Security.Cryptography.X509Certificates.X509CertificateCollection]::new(), [Security.Authentication.SslProtocols]::None, $true)
+        if (-not $handshake.Wait(12000)) { throw 'timed out' }
+        # Request HTTP/1.0 with connection close so the response body is not chunked.
+        $phase = 'HTTPS response'
+        $tls.WriteTimeout = 8000
+        $request = "GET $($site.PathAndQuery) HTTP/1.0`r`nHost: $($site.Authority)`r`nConnection: close`r`n`r`n"
+        $bytes = [Text.Encoding]::ASCII.GetBytes($request)
+        $tls.Write($bytes, 0, $bytes.Length)
+        $buffer = [byte[]]::new(4096)
+        $response = [Text.StringBuilder]::new()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $remaining = 12000 - [int]$clock.ElapsedMilliseconds
+            if ($remaining -le 0) { throw 'timed out' }
+            $tls.ReadTimeout = $remaining
+            $count = $tls.Read($buffer, 0, $buffer.Length)
+            if ($response.Length + $count -gt 131072) { throw 'response exceeded 128 KiB' }
+            $null = $response.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $count))
+        } while ($count -gt 0)
+    } catch {
+        throw ("{0}: {1}" -f $phase, $_.Exception.GetBaseException().Message)
+    } finally {
+        if ($tls) { $tls.Dispose() }
+        $tcp.Close()
     }
-    $http, $remote, $local = $Matches[1], $Matches[2], $Matches[3]
-    if ($code -ne 0) {
-        $meaning = @{6='DNS lookup';7='TCP connect';28='timeout';35='TLS handshake';52='empty response';56='receive';60='certificate verification'}
-        $detail = $meaning[$code]
-        $message = Get-Content -LiteralPath $curlError -Raw -ErrorAction SilentlyContinue
-        if ($message -match '\b(?:CRYPT_E|SEC_E|CERT_E)_[A-Z_]+\b') { $detail = "$detail $($Matches[0])" }
-        throw "curl=$code $detail, HTTP=$http"
-    }
-    if ($http -ne '200') { throw "HTTP=$http" }
-    if (-not $remote -or -not $local) { throw 'curl did not report both socket addresses' }
-    $route = @(Find-NetRoute -LocalIPAddress $local -RemoteIPAddress $remote)
-    if ($route.InterfaceIndex -notcontains $adapter.ifIndex) {
-        $found = ($route.InterfaceIndex | Sort-Object -Unique) -join ','
-        throw "route interface=$found, expected TUN=$($adapter.ifIndex)"
-    }
-    if ($lines.Count -lt 2) { throw 'empty response body' }
-    $body = ($lines[0..($lines.Count-2)] -join "`n").Trim()
+    $parts = $response.ToString() -split "\r\n\r\n", 2
+    if ($parts.Count -ne 2 -or $parts[0] -notmatch '^HTTP/1\.[01] (\d{3})\b') { throw 'invalid HTTP response' }
+    if ($Matches[1] -ne '200') { throw "HTTP=$($Matches[1])" }
+    $body = $parts[1].Trim()
     if ($site.Host -eq 'example.com') {
         if ($body -notmatch '(?i)Example Domain') { throw 'unexpected HTTPS test page' }
         return 'HTTPS verified via TUN; public exit IP unavailable'
@@ -192,8 +213,7 @@ try {
         return
     }
     if (-not $ProxyUrl) {
-        $secret = Read-Host 'Paste the proxy URL (hidden)' -AsSecureString
-        try { $ProxyUrl = [Net.NetworkCredential]::new('', $secret).Password } finally { $secret.Dispose() }
+        $ProxyUrl = Read-Host 'Paste the proxy URL'
     }
     $outbound = Read-ProxyEndpoint $ProxyUrl
     # Pin the upstream address before changing DNS/routes; keep its original TLS name.
@@ -266,9 +286,14 @@ try {
             if (Test-Path -LiteralPath $engineLog) {
                 try {
                     $savedLog = Join-Path $root 'last-failure.log'
-                    Get-Content -LiteralPath $engineLog -Tail 120 | Set-Content -LiteralPath $savedLog -Encoding UTF8
-                    Write-Warning "Local sing-box log for this attempt: $savedLog"
-                    $logText = Get-Content -LiteralPath $savedLog -Raw
+                    $logText = (@(Get-Content -LiteralPath $engineLog -Tail 120) -join [Environment]::NewLine)
+                    if ($logText) {
+                        [IO.File]::WriteAllText($savedLog, $logText)
+                        Write-Warning "Local sing-box log for this attempt: $savedLog"
+                    } else {
+                        [IO.File]::WriteAllText($savedLog, 'No sing-box warnings or errors were logged for this attempt.')
+                        Write-Warning 'sing-box recorded no warnings or errors for this attempt.'
+                    }
                     if ($logText -match '\b407\b|proxy authentication required') {
                         Write-Warning 'Engine log contains HTTP 407 (proxy authentication required).'
                     } elseif ($logText -match 'x509:|certificate verify failed') {
