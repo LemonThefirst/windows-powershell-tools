@@ -1,0 +1,20 @@
+name: Mixed proxy installer
+on:
+  push:
+    branches: [mixed-proxy-count]
+    paths:
+      - 'windows-mixed-proxy/*.ps1'
+      - '.github/workflows/mixed-proxy.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test with Windows PowerShell 5.1
+        shell: powershell
+        run: .\windows-mixed-proxy\Test-MixedProxy.ps1
