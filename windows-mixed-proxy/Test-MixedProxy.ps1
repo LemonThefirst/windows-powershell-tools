@@ -32,7 +32,7 @@ function Start-ScheduledTask($TaskName) {
     $port = [int]$config.services[0].addr.Split(':')[1]
     $listeners.Add($port, [pscustomobject]@{
         ExecutablePath = $action.Execute
-        CommandLine = '"{0}" {1}' -f $action.Execute, $action.Arguments
+        CommandLine = ('"{0}" {1}' -f $action.Execute, $action.Arguments)
     })
 }
 function Set-ScheduledTask { throw 'Unexpected startup task modification' }
@@ -65,6 +65,15 @@ try {
     Assert-True ((Read-ProxyCount 1 1) -eq 3 -and $answers.Count -eq 0) 'Prompt validation failed'
     Write-Output 'PASS prompt defaults and invalid input'
 
+    $bind = [scriptblock]::Create($tree.ParamBlock.Extent.Text + [Environment]::NewLine + 'return $Count')
+    Assert-True ((& $bind -InstallRemote -Count 3) -eq 3) 'Explicit count did not bind'
+    foreach ($invalid in @(0, -1, 50001)) {
+        $rejected = $false
+        try { & $bind -InstallRemote -Count $invalid | Out-Null } catch { $rejected = $true }
+        Assert-True $rejected 'Invalid explicit count accepted'
+    }
+    Write-Output 'PASS parameter binding and invalid counts'
+
     Install-ProxySet $root 1
     $first = Join-Path $root 'gost.json'
     $hash = (Get-FileHash $first).Hash
@@ -82,10 +91,13 @@ try {
     Install-ProxySet $root 3
     Install-ProxySet $root 1
     Assert-True ((Get-ConfigHashes) -eq $hashes) 'Repeat or smaller target modified existing files'
+    $listeners.Remove($rules['RandomMixedProxy-Remote-2'])
+    $tasks.Remove('RandomMixedProxy-Remote-2')
     $rules.Remove('RandomMixedProxy-Remote-2')
     Install-ProxySet $root 3
     Assert-True ($rules.Count -eq 3 -and $listeners.Count -eq 3) 'Missing rule was not restored'
-    Write-Output 'PASS 3 -> 3, 3 -> 1 and firewall repair'
+    Assert-True ($tasks.Count -eq 3 -and (Get-ConfigHashes) -eq $hashes) 'Task repair modified existing files'
+    Write-Output 'PASS 3 -> 3, 3 -> 1 and missing task and firewall repair'
 
     $bad = Join-Path $root 'gost-4.json'
     [IO.File]::WriteAllText($bad, '{invalid', $utf8)
